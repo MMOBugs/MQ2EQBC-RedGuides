@@ -280,7 +280,9 @@ public:
 	int processMain(int exitOnFail);
 	void setExitFlag();
 	void setPort(int newPort);
+	int getPort() const { return iPort; }
 	in_addr_t setAddr(char* newAddr);
+	bool portAvailable();
 	int setLogfile(char* szLogfile);
 	static void vCtrlCHandler(int iValue);
 	static void vBrokenHandler(int iValue);
@@ -2240,6 +2242,32 @@ int CEqbcs::processMain(int exitOnFail)
 }
 
 // ---------------------------------------------------------------------
+// True when the configured address/port can be bound (no other server has it)
+// ---------------------------------------------------------------------
+bool CEqbcs::portAvailable()
+{
+	if (CSockio::iStartupSockets(0) != 0)
+		return false;
+
+	int iHandle = (int)socket(AF_INET, SOCK_STREAM, 0);
+	if (iHandle < 0)
+		return false;
+
+	int socketOpt = 1;
+#ifdef UNIXWIN
+	setsockopt(iHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&socketOpt, sizeof(socketOpt));
+#endif
+	struct sockaddr_in sockAddress = {};
+	sockAddress.sin_family = AF_INET;
+	sockAddress.sin_addr.s_addr = iAddr;
+	sockAddress.sin_port = htons((unsigned short)iPort);
+
+	const bool bAvailable = bind(iHandle, (struct sockaddr *)&sockAddress, sizeof(sockAddress)) == 0;
+	CSockio::iCloseSock(iHandle, 0, 0, 0);
+	return bAvailable;
+}
+
+// ---------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------
 int main(int argc, char* argv[])
@@ -2425,6 +2453,7 @@ int main(int argc, char* argv[])
 		if (!mq::ci_equals(ProgramPath.filename().wstring(), thisProgramPath.filename().wstring()))
 		{
 			std::error_code ec;
+			bool runHere = false;
 			if (exists(ProgramPath, ec))
 			{
 				if (IsProcessRunning(ProgramPath.filename().wstring().c_str()))
@@ -2434,63 +2463,74 @@ int main(int argc, char* argv[])
 						fprintf(stdout, "Please exit out of the alternate EQBCS for an update: %ws\n", ProgramPath.wstring().c_str());
 						system("pause");
 					}
+					else if (bcs.portAvailable())
+					{
+						// Another server already runs from the renamed copy but on a different port or
+						// interface, so run this one from this exe instead of reusing that copy.
+						fprintf(stdout, "Alternate EQBCS is already running: %ws - starting another server on port %d\n",
+							ProgramPath.wstring().c_str(), bcs.getPort());
+						runHere = true;
+					}
 					else
 					{
 						fprintf(stdout, "Alternate EQBCS is already running: %ws\n", ProgramPath.wstring().c_str());
 						exit(0);
 					}
 				}
-				if (!mq::file_equals(thisProgramPath, ProgramPath) && !remove(ProgramPath, ec))
+				if (!runHere && !mq::file_equals(thisProgramPath, ProgramPath) && !remove(ProgramPath, ec))
 				{
 					fprintf(stderr, "Could not delete alternate EQBCS: %ws\n", ProgramPath.wstring().c_str());
 					exit(1);
 				}
 			}
-			if (!exists(ProgramPath, ec) && !std::filesystem::copy_file(thisProgramPath, ProgramPath, ec))
+			if (!runHere)
 			{
-				fprintf(stderr, "Could not create duplicate of this program at: %ws\n", ProgramPath.wstring().c_str());
-				exit(1);
-			}
-
-			std::string fullCommandLine = '"' + ProgramPath.string() + '"';
-			fullCommandLine += " -r";
-			for (int i = 1; i < argc; ++i) {
-				fullCommandLine += " ";
-				if (mq::find_substr(argv[i], " ") != -1)
+				if (!exists(ProgramPath, ec) && !std::filesystem::copy_file(thisProgramPath, ProgramPath, ec))
 				{
-					fullCommandLine += '"';
-					fullCommandLine += argv[i];
-					fullCommandLine += '"';
+					fprintf(stderr, "Could not create duplicate of this program at: %ws\n", ProgramPath.wstring().c_str());
+					exit(1);
+				}
+
+				std::string fullCommandLine = '"' + ProgramPath.string() + '"';
+				fullCommandLine += " -r";
+				for (int i = 1; i < argc; ++i) {
+					fullCommandLine += " ";
+					if (mq::find_substr(argv[i], " ") != -1)
+					{
+						fullCommandLine += '"';
+						fullCommandLine += argv[i];
+						fullCommandLine += '"';
+					}
+					else
+					{
+						fullCommandLine += argv[i];
+					}
+				}
+
+				STARTUPINFOA si = {};
+				wil::unique_process_information pi;
+
+				if (CreateProcessA(ProgramPath.string().c_str(), // Application Name - Null says use command line processor
+						&fullCommandLine[0], // Command line arguments
+						nullptr,            // Process Attributes - handle not inheritable
+						nullptr,            // Thread Attributes - handle not inheritable
+						false,              // Set handle inheritance to FALSE
+						CREATE_NEW_CONSOLE, // Creation Flags - Create a new console window instead of running in the existing console
+						nullptr,            // Use parent's environment block
+						nullptr,            // Use parent's starting directory
+						&si,  // Pointer to STARTUPINFO structure
+						&pi)  // Pointer to PROCESS_INFORMATION structure
+					)
+				{
+					WritePrivateProfileStringA("Internal", "RenamedProcess", ProgramPath.filename().string().c_str(), GetINIFileName(thisProgramPath).c_str());
 				}
 				else
 				{
-					fullCommandLine += argv[i];
+					fprintf(stderr, "Could not launch alternate EQBCS at: %s\n", ProgramPath.string().c_str());
 				}
+				fflush(stderr);
+				exit(0);
 			}
-
-			STARTUPINFOA si = {};
-			wil::unique_process_information pi;
-
-			if (CreateProcessA(ProgramPath.string().c_str(), // Application Name - Null says use command line processor
-					&fullCommandLine[0], // Command line arguments
-					nullptr,            // Process Attributes - handle not inheritable
-					nullptr,            // Thread Attributes - handle not inheritable
-					false,              // Set handle inheritance to FALSE
-					CREATE_NEW_CONSOLE, // Creation Flags - Create a new console window instead of running in the existing console
-					nullptr,            // Use parent's environment block
-					nullptr,            // Use parent's starting directory
-					&si,  // Pointer to STARTUPINFO structure
-					&pi)  // Pointer to PROCESS_INFORMATION structure
-				)
-			{
-				WritePrivateProfileStringA("Internal", "RenamedProcess", ProgramPath.filename().string().c_str(), GetINIFileName(thisProgramPath).c_str());
-			}
-			else
-			{
-				fprintf(stderr, "Could not launch alternate EQBCS at: %s\n", ProgramPath.string().c_str());
-			}
-			fflush(stderr);
-			exit(0);
 		}
 	}
 
