@@ -64,6 +64,7 @@ char* strtok_s(char* the_string, rsize_t* len, const char* delimiter, char** con
 #include <time.h>
 #include <sys/stat.h>
 #include <pwd.h>
+#include <fcntl.h>
 #include <safeclib/safe_str_lib.h>
 #include "contrib/mqstring_stub.h"
 #ifndef _SH_DENYNO
@@ -88,6 +89,14 @@ typedef unsigned long in_addr_t;
 #endif
 
 constexpr int MAX_BUFFER_EQBC = 32768;
+
+#ifdef UNIXWIN
+#define SOCK_LASTERR() WSAGetLastError()
+#define SOCK_WOULDBLOCK WSAEWOULDBLOCK
+#else
+#define SOCK_LASTERR() errno
+#define SOCK_WOULDBLOCK EWOULDBLOCK
+#endif
 
 std::string s_currentFile = "eqbcs.exe";
 std::string s_LoginString = LOGIN_START_TOKEN;
@@ -147,6 +156,10 @@ public: // Constants
 	static const int MAX_CHARNAMELEN;
 	static const int CMD_BUFSIZE;
 	static const int PING_SECONDS;
+	static const int DEAD_SECONDS;
+	static const int LOGIN_SECONDS;
+	static const int MAX_LINELEN;
+	static const size_t MAX_PENDING_OUT;
 	static const unsigned char MSG_TYPE_NORMAL;
 	static const unsigned char MSG_TYPE_NBMSG;
 	static const unsigned char MSG_TYPE_MSGALL;
@@ -175,6 +188,10 @@ public: // Vars
 	CClientNode *next;
 	time_t lastPingSecs;
 	int lastPingReponseTimeSecs;
+	time_t connectSecs;       // when the connection was accepted
+	time_t lastHeardSecs;     // last time anything was received (PONG included)
+	int inLineLen;            // chars buffered for the current line
+	std::string pendingOut;   // bytes the socket could not take yet (sockets are non-blocking)
 public:
 	CClientNode(const char* szCharName, int iSocketHandle, CClientNode* newNext);
 	~CClientNode();
@@ -241,6 +258,8 @@ private:
 	void NotifyNetBotChanges();
 	void DoCommand(CClientNode *cn);
 	void ReadAllClients(fd_set *fds);
+	void ProcessChar(CClientNode *cn, char ch);
+	void WriteAllClients();
 	void PingAllClients(time_t curTime);
 	void CleanDeadClients();
 	void CloseDeadClients();
@@ -250,7 +269,7 @@ private:
 	void AuthorizeClients();
 	void HandleLocal();
 	int CheckClients();
-	void SetupSelect(fd_set *fds);
+	void SetupSelect(fd_set *fds, fd_set *writeFds);
 	void PrintWelcome();
 	void ProcessLoop(struct sockaddr_in *sockAddress);
 	void NotifyClientJoin(char *szName);
@@ -289,6 +308,14 @@ const int CCharBufNode::CHUNKSIZE=      4000;
 
 const int CClientNode::MAX_CHARNAMELEN= 70;
 const int CClientNode::PING_SECONDS=    30;
+// Nothing heard (not even a PONG) for this long: the connection is dead.
+const int CClientNode::DEAD_SECONDS=    120;
+// Connected but never logged in for this long: drop it.
+const int CClientNode::LOGIN_SECONDS=   60;
+// Longest line kept; the rest of an over-long line is dropped (the handlers copy into 32K buffers).
+const int CClientNode::MAX_LINELEN=     30000;
+// A client that has not read this much queued output is too slow (or frozen): drop it.
+const size_t CClientNode::MAX_PENDING_OUT= 4*1024*1024;
 // CMD_BUFSIZE Must be longer than MAX_CHARNAMELEN - see code.
 // Also, must be large enough to handle NetBots msgs.
 const int CClientNode::CMD_BUFSIZE=     32000;
@@ -769,7 +796,7 @@ CCharBufNode::CCharBufNode()
 
 CCharBufNode::~CCharBufNode()
 {
-	delete buffer;
+	delete[] buffer;
 }
 
 void CCharBufNode::reset()
@@ -932,6 +959,8 @@ CClientNode::CClientNode(const char* szCharName, int iSocketHandle, CClientNode*
 	this->chanList=NULL;
 	lastPingReponseTimeSecs = 0;
 	lastPingSecs = time(NULL); // pretend we have already pinged.
+	connectSecs = lastHeardSecs = lastPingSecs;
+	inLineLen = 0;
 
 	bTempWriteBlock = false;
 
@@ -952,8 +981,10 @@ CClientNode::CClientNode(const char* szCharName, int iSocketHandle, CClientNode*
 
 CClientNode::~CClientNode()
 {
-	if (this->chanList)
-		delete this->chanList;
+	// these were never freed (about 32K leaked per disconnect), and arrays need delete[]
+	delete[] this->chanList;
+	delete[] this->szCharName;
+	delete[] this->cmdBuf;
 	if (inBuf) delete inBuf;
 	inBuf = NULL;
 	if (outBuf) delete outBuf;
@@ -1031,15 +1062,21 @@ int CEqbcs::NET_initServer(int iPort, struct sockaddr_in *sockAddress)
 		perror("Failed to create winsock");
 	}
 
-	if ((iHandle = (int)socket(AF_INET,SOCK_STREAM,0))==0) {
+	if ((iHandle = (int)socket(AF_INET,SOCK_STREAM,0))<0) {
 		// if socket failed then display error and exit
 		perror("Create master_socket");
 		return -1;
 	}
 
+#ifdef UNIXWIN
+	// On Windows SO_REUSEADDR lets a second server bind the same port and silently share it,
+	// so ask for the port exclusively instead.  A second copy then fails to start.
+	if (setsockopt(iHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&socketOpt, sizeof(socketOpt))<0) {
+#else
 	// multi connections
 	if (setsockopt(iHandle, SOL_SOCKET, SO_REUSEADDR, (char *)&socketOpt, sizeof(socketOpt))<0) {
-		CSockio::iCloseSock(iServerHandle, 1, 1, EQBCS_TraceSockets);
+#endif
+		CSockio::iCloseSock(iHandle, 1, 1, EQBCS_TraceSockets);
 		perror("setsockopt");
 		return -1;
 	}
@@ -1049,13 +1086,16 @@ int CEqbcs::NET_initServer(int iPort, struct sockaddr_in *sockAddress)
 	sockAddress->sin_port = htons((unsigned short)iPort);
 
 	if (bind(iHandle, (struct sockaddr *)sockAddress, sizeof(struct sockaddr_in))<0) {
-		// if bind failed then display error message and exit
-		perror("bind");
+		fprintf(stderr, "ERROR: Could not use port %d - is another EQBCS already running?\n", iPort);
+		CSockio::vPrintSockErr();
+		CSockio::iCloseSock(iHandle, 0, 0, EQBCS_TraceSockets);
+		return -1;
 	}
 
-	// backlog of 1 - Keep it light
-	if (listen(iHandle, 1)<0) {
+	if (listen(iHandle, SOMAXCONN)<0) {
 		perror("listen");
+		CSockio::iCloseSock(iHandle, 0, 0, EQBCS_TraceSockets);
+		return -1;
 	}
 
 	return iHandle;
@@ -1312,6 +1352,13 @@ void CEqbcs::HandleNewClient(struct sockaddr_in *sockAddress)
 		sprintf_s(buf, sizeof(buf), "-- Client connection: fd %d (%s)\n", iSocketHandle, clientIP);
 		WriteLocalString(buf);
 
+		// Non-blocking, so one client that stops reading can't block send() and freeze the server.
+#ifdef UNIXWIN
+		u_long ulNonBlocking = 1;
+		ioctlsocket(iSocketHandle, FIONBIO, &ulNonBlocking);
+#else
+		fcntl(iSocketHandle, F_SETFL, fcntl(iSocketHandle, F_GETFL, 0) | O_NONBLOCK);
+#endif
 		clientList = new CClientNode("--LOGIN--", iSocketHandle, clientList);
 	}
 	else {
@@ -1330,17 +1377,21 @@ void CEqbcs::HandleUpdateChannels(CClientNode *cn)
 	char szTemp[MAX_BUFFER_EQBC] = { 0 };
 	int i=0;
 
-	if (cn->chanList!=NULL)
-		delete cn->chanList;
-	while (cn->inBuf->hasWaiting())
-		szTemp[i++]=cn->inBuf->readChar();
+	delete[] cn->chanList;
+	// bounded copy: an over-long channel list used to overflow szTemp
+	while (cn->inBuf->hasWaiting()) {
+		char ch = cn->inBuf->readChar();
+		if (i < (int)sizeof(szTemp) - 1)
+			szTemp[i++] = ch;
+	}
 	szTemp[i]=0;
 	int bufflen = static_cast<int>(strlen(szTemp)) + 1;
 	cn->chanList = new char[bufflen];
 	strcpy_s(cn->chanList, bufflen, szTemp);
-	sprintf_s(szTemp, sizeof(szTemp), "%s joined channels %s.\n", cn->szCharName, cn->chanList);
-	cn->outBuf->writesz(szTemp);
-	WriteLocalString(szTemp);
+	// built as a std::string: sprintf_s into szTemp aborted the server when name + list didn't fit
+	const std::string joined = std::string(cn->szCharName) + " joined channels " + cn->chanList + ".\n";
+	cn->outBuf->writesz(joined.c_str());
+	WriteLocalString(joined.c_str());
 }
 
 // ---------------------------------------------------------------------
@@ -1356,10 +1407,11 @@ void CEqbcs::HandleTell(CClientNode *cn)
 	int i=0;
 	CClientNode *cn_to=clientList;
 
-	ch=cn->inBuf->readChar();
-	while (ch!=' ' && ch!='\n' && ch!='\0' && i<CClientNode::MAX_CHARNAMELEN-1 && cn->inBuf->hasWaiting()) {
-		szName[i++]=ch;
+	// read the name up to the first space; the old loop dropped the last letter when no message followed
+	while (cn->inBuf->hasWaiting() && i<CClientNode::MAX_CHARNAMELEN-1) {
 		ch=cn->inBuf->readChar();
+		if (ch==' ' || ch=='\n' || ch=='\0') break;
+		szName[i++]=ch;
 	}
 	szName[i]='\0';
 
@@ -1367,7 +1419,7 @@ void CEqbcs::HandleTell(CClientNode *cn)
 	while (cn->inBuf->hasWaiting()) {
 		ch=cn->inBuf->readChar();
 		if (ch=='\\' && cn->inBuf->hasWaiting()) ch=cn->inBuf->readChar();
-		szMsg[i++]=ch;
+		if (i < (int)sizeof(szMsg)-2) szMsg[i++]=ch; // bounded: a 32K+ message used to overflow szMsg
 	}
 	szMsg[i++]='\n';
 	szMsg[i]='\0';
@@ -1384,7 +1436,7 @@ void CEqbcs::HandleTell(CClientNode *cn)
 		i=0;
 		for (cn_to=clientList; cn_to!=NULL; cn_to=cn_to->next) {
 			if((cn->bLocalEcho || cn_to!=cn) && cn_to->chanList!=NULL) {
-				strncpy_s(szTemp, sizeof(szTemp), cn_to->chanList, MAX_BUFFER_EQBC);
+				strncpy_s(szTemp, sizeof(szTemp), cn_to->chanList, sizeof(szTemp)-1); // count must be < size or it aborts
 				char* next_token = nullptr;
 				rsize_t* szTempLen = nullptr;
 				token = strtok_s(szTemp, szTempLen, " \n", &next_token);
@@ -1422,10 +1474,11 @@ void CEqbcs::HandleBciMessage(CClientNode *cn)
 	int i=0;
 	CClientNode *cn_to=clientList;
 
-	ch=cn->inBuf->readChar();
-	while (ch!=' ' && ch!='\n' && ch!='\0' && i<CClientNode::MAX_CHARNAMELEN-1 && cn->inBuf->hasWaiting()) {
-		szName[i++]=ch;
+	// read the name up to the first space; the old loop dropped the last letter when no message followed
+	while (cn->inBuf->hasWaiting() && i<CClientNode::MAX_CHARNAMELEN-1) {
 		ch=cn->inBuf->readChar();
+		if (ch==' ' || ch=='\n' || ch=='\0') break;
+		szName[i++]=ch;
 	}
 	szName[i]='\0';
 
@@ -1433,7 +1486,7 @@ void CEqbcs::HandleBciMessage(CClientNode *cn)
 	while (cn->inBuf->hasWaiting()) {
 		ch=cn->inBuf->readChar();
 		if (ch=='\\' && cn->inBuf->hasWaiting()) ch=cn->inBuf->readChar();
-		szMsg[i++]=ch;
+		if (i < (int)sizeof(szMsg)-2) szMsg[i++]=ch; // bounded: a 32K+ message used to overflow szMsg
 	}
 	szMsg[i++]='\n';
 	szMsg[i]='\0';
@@ -1449,7 +1502,7 @@ void CEqbcs::HandleBciMessage(CClientNode *cn)
 		i=0;
 		for (cn_to=clientList; cn_to!=NULL; cn_to=cn_to->next) {
 			if((cn->bLocalEcho || cn_to!=cn) && cn_to->chanList!=NULL) {
-				strncpy_s(szTemp, sizeof(szTemp), cn_to->chanList, MAX_BUFFER_EQBC);
+				strncpy_s(szTemp, sizeof(szTemp), cn_to->chanList, sizeof(szTemp)-1); // count must be < size or it aborts
 				char* next_token = nullptr;
 				rsize_t* szTempLen = nullptr;
 				token = strtok_s(szTemp, szTempLen, " \n", &next_token);
@@ -1563,7 +1616,9 @@ void CEqbcs::DoCommand(CClientNode *cn)
 				return;
 			}
 			if (strncmp("LOCALECHO", cn->cmdBuf,9) == 0) {
-				(cn->cmdBuf[10]=='1') ? cn->bLocalEcho=1 : cn->bLocalEcho=0;
+				// "LOCALECHO 1"/"LOCALECHO 0" sets it, plain "LOCALECHO" toggles (it used to read a leftover byte)
+				if (cn->cmdBuf[9] == ' ') cn->bLocalEcho = (cn->cmdBuf[10] == '1');
+				else cn->bLocalEcho = !cn->bLocalEcho;
 				cn->outBuf->writesz("-- Local Echo: ");
 				(cn->bLocalEcho) ? cn->outBuf->writesz("ON\n") : cn->outBuf->writesz("OFF\n");
 				return;
@@ -1584,6 +1639,24 @@ void CEqbcs::PingAllClients( time_t curTime )
 {
 	for ( CClientNode *cn = clientList; cn != NULL; cn = cn->next )
 	{
+		if (cn->iSocketHandle == -1 || cn->closeMe)
+			continue;
+		if (!cn->bAuthorized && curTime - cn->connectSecs > CClientNode::LOGIN_SECONDS)
+		{
+			WriteLocalString("-- Closing connection that never logged in.\n");
+			cn->closeMe = 1;
+			continue;
+		}
+		// Clients answer every PING, so long silence means the connection is gone
+		// (crashed PC, pulled network) without the socket ever reporting an error.
+		if (cn->bAuthorized && curTime - cn->lastHeardSecs > CClientNode::DEAD_SECONDS)
+		{
+			WriteLocalString("-- ");
+			WriteLocalString(cn->szCharName);
+			WriteLocalString(" stopped responding - closing connection.\n");
+			cn->closeMe = 1;
+			continue;
+		}
 		if ( cn->lastPingSecs + cn->PING_SECONDS < curTime )
 		{
 			cn->outBuf->writesz( "\tPING\n" );
@@ -1593,82 +1666,135 @@ void CEqbcs::PingAllClients( time_t curTime )
 }
 
 // ---------------------------------------------------------------------
+// Handle one received character
+// ---------------------------------------------------------------------
+void CEqbcs::ProcessChar(CClientNode *cn, char ch)
+{
+	if (cn->bAuthorized && cn->bCmdMode == false)
+	{
+		if (ch == '\t' && cn->inBuf->hasWaiting() == 0)
+		{
+			cn->bCmdMode = true;
+		}
+		else if (ch == '\n')
+		{
+			cn->readyToSend = 1;
+			cn->lastChar = ' '; // force to no spaces at start of next line
+			cn->inLineLen = 0;
+			// Reads come in chunks now, so send this line before the next one is buffered behind it.
+			HandleReadyToSend();
+		}
+		else if (cn->lastChar != ' ' || ch != ' ')
+		{
+			// The handlers copy a line into 32K buffers: drop the rest of an over-long line.
+			if (cn->inLineLen < CClientNode::MAX_LINELEN)
+			{
+				cn->inBuf->writeChar(ch);
+				cn->inLineLen++;
+			}
+			cn->lastChar = ch;
+		}
+	}
+	else if (cn->cmdBufUsed < (CClientNode::CMD_BUFSIZE-1))
+	{
+		if (ch == '\n' && cn->bCmdMode)
+		{
+			cn->cmdBuf[cn->cmdBufUsed] = 0;
+			DoCommand(cn);
+			cn->lastChar = ' ';
+		}
+		else if (ch != '\r')
+		{
+			cn->cmdBuf[cn->cmdBufUsed] = ch;
+			cn->cmdBufUsed++;
+			// Log in as soon as the login ends, so what follows it in the same read is handled as logged in.
+			if (!cn->bAuthorized && ch == ';')
+			{
+				AuthorizeClients();
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
 // Read All Clients that (might) have pending data
 // ---------------------------------------------------------------------
 void CEqbcs::ReadAllClients(fd_set *fds)
 {
-	char ch;
-	int iBytesRead;
-	int lastRet = CSockio::OKAY;
-
-#ifdef UNIXWIN
-	WSASetLastError(0);
-#endif
+	char buf[4096];
 
 	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next)
 	{
-		if (FD_ISSET(cn->iSocketHandle, fds))
+		if (cn->iSocketHandle == -1 || cn->closeMe || !FD_ISSET(cn->iSocketHandle, fds))
+			continue;
+		// read in chunks instead of one byte per select() wakeup
+		int iBytesRead = recv(cn->iSocketHandle, buf, sizeof(buf), 0);
+		if (iBytesRead > 0)
 		{
-			if ((lastRet = CSockio::iReadSock(cn->iSocketHandle, &ch, 1, &iBytesRead)) == CSockio::OKAY && iBytesRead)
+			cn->lastHeardSecs = time(NULL);
+			for (int i = 0; i < iBytesRead && !cn->closeMe; i++)
 			{
-				if (iBytesRead < 0)
-				{
-					cn->lastReadError = iBytesRead;
-					cn->closeMe = 1;
-				}
-				else if (cn->bAuthorized && cn->bCmdMode == false)
-				{
-					if (ch == '\t' && cn->inBuf->hasWaiting() == 0)
-					{
-						cn->bCmdMode = true;
-					}
-					else if (ch == '\n')
-					{
-						cn->readyToSend = 1;
-						cn->lastChar = ' '; // force to no spaces at start of next line
-					}
-					else if (cn->lastChar != ' ' || ch != ' ')
-					{
-						cn->inBuf->writeChar(ch);
-						cn->lastChar = ch;
-					}
-				}
-				else if (cn->cmdBufUsed < (CClientNode::CMD_BUFSIZE-1))
-				{
-					if (ch == '\n' && cn->bCmdMode)
-					{
-						cn->cmdBuf[cn->cmdBufUsed] = 0;
-						DoCommand(cn);
-						cn->lastChar = ' ';
-					}
-					else if (ch != '\r')
-					{
-						cn->cmdBuf[cn->cmdBufUsed] = ch;
-						cn->cmdBufUsed++;
-					}
-				}
+				ProcessChar(cn, buf[i]);
 			}
-			else
+		}
+		else if (iBytesRead == 0)
+		{
+			// Connection closed by the client
+			cn->lastReadError = -1;
+			cn->closeMe = 1;
+		}
+		else if (SOCK_LASTERR() != SOCK_WOULDBLOCK)
+		{
+			cn->lastReadError = SOCK_LASTERR();
+			cn->closeMe = 1;
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// Send queued output.  Sockets are non-blocking: whatever a client can't take
+// yet waits in pendingOut, and a client that falls too far behind is dropped
+// instead of freezing the server for everyone.
+// ---------------------------------------------------------------------
+void CEqbcs::WriteAllClients()
+{
+	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next)
+	{
+		if (cn->iSocketHandle == -1 || cn->lastWriteError != 0)
+		{
+			while (cn->outBuf->hasWaiting()) cn->outBuf->readChar();
+			cn->pendingOut.clear();
+			continue;
+		}
+		while (cn->outBuf->hasWaiting())
+		{
+			cn->pendingOut.push_back(cn->outBuf->readChar());
+		}
+		while (!cn->pendingOut.empty())
+		{
+			int iChunk = cn->pendingOut.size() > 65536 ? 65536 : (int)cn->pendingOut.size();
+			int iBytesWrote = send(cn->iSocketHandle, cn->pendingOut.data(), iChunk, 0);
+			if (iBytesWrote > 0)
 			{
-#ifdef UNIXWIN
-				if (lastRet != CSockio::OKAY || WSAGetLastError()) {
-					if (lastRet == -2) {
-						cn->lastReadError = -1;
-					}
-					else {
-						CSockio::vPrintSockErr();
-						cn->lastReadError = WSAGetLastError();
-					}
-					cn->closeMe = 1;
-					WSASetLastError(0);
-				}
-#else
-				if (lastRet == CSockio::READERR) {
-					cn->lastReadError = 1;
-					cn->closeMe = 1;
-				}
-#endif
+				cn->pendingOut.erase(0, iBytesWrote);
+				continue;
 			}
+			if (iBytesWrote < 0 && SOCK_LASTERR() == SOCK_WOULDBLOCK)
+			{
+				break; // socket is full, try again next loop
+			}
+			cn->lastWriteError = iBytesWrote < 0 ? SOCK_LASTERR() : -1;
+			cn->closeMe = 1;
+			cn->pendingOut.clear();
+		}
+		if (cn->pendingOut.size() > CClientNode::MAX_PENDING_OUT)
+		{
+			WriteLocalString("-- ");
+			WriteLocalString(cn->szCharName);
+			WriteLocalString(" is not reading its messages - closing connection.\n");
+			cn->lastWriteError = -1;
+			cn->closeMe = 1;
+			cn->pendingOut.clear();
 		}
 	}
 }
@@ -1711,7 +1837,8 @@ void CEqbcs::CloseDeadClients()
 {
 	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next) {
 		if (cn->iSocketHandle != -1 && cn->closeMe == 1) {
-			CSockio::iCloseSock(cn->iSocketHandle, 1, 1, EQBCS_TraceSockets);
+			// No linger: a lingering close on a dead client would stall (blocking) or fail (non-blocking)
+			CSockio::iCloseSock(cn->iSocketHandle, 1, 0, EQBCS_TraceSockets);
 			NotifyClientQuit(cn->szCharName);
 			WriteLocalString("-- ");
 			WriteLocalString(cn->szCharName);
@@ -1734,7 +1861,7 @@ void CEqbcs::CloseAllSockets()
 
 	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next) {
 		if (cn->iSocketHandle != -1) {
-			CSockio::iCloseSock(cn->iSocketHandle, 1, 1, EQBCS_TraceSockets);
+			CSockio::iCloseSock(cn->iSocketHandle, 1, 0, EQBCS_TraceSockets);
 			cn->iSocketHandle = -1;
 		}
 	}
@@ -1817,7 +1944,7 @@ void CEqbcs::HandleReadyToSend()
 void CEqbcs::KickOffSameName(CClientNode *cnCheck)
 {
 	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next) {
-		if (cn != cnCheck && strcmp(cn->szCharName, cnCheck->szCharName) == 0) {
+		if (cn != cnCheck && strcasecmp(cn->szCharName, cnCheck->szCharName) == 0) { // tells match names case-insensitively too
 			cn->closeMe = true;
 			WriteLocalString("-- Kicking off connection the same as: ");
 			WriteLocalString(cn->szCharName);
@@ -1855,7 +1982,9 @@ void CEqbcs::AuthorizeClients()
 					if (endPos != std::string::npos)
 					{
 						std::string_view charName = tmpBuf.substr(startPos, endPos - startPos);
-						strncpy_s(cn->szCharName, CClientNode::MAX_CHARNAMELEN, charName.data(), charName.length());
+						// clamp: a name of MAX_CHARNAMELEN or more made strncpy_s abort the server
+						const size_t nameLen = charName.length() < (size_t)CClientNode::MAX_CHARNAMELEN - 1 ? charName.length() : (size_t)CClientNode::MAX_CHARNAMELEN - 1;
+						strncpy_s(cn->szCharName, CClientNode::MAX_CHARNAMELEN, charName.data(), nameLen);
 						cn->bAuthorized = true;
 						cn->cmdBufUsed = 0;
 						NotifyClientJoin(cn->szCharName);
@@ -1888,11 +2017,7 @@ void CEqbcs::HandleLocal()
 // ---------------------------------------------------------------------
 int CEqbcs::CheckClients()
 {
-	char writeBuf[MAX_BUFFER_EQBC];
-	int bufUsed;
-	int maxBuf = sizeof(writeBuf);
 	int iRetCode = 0;
-	int iBytesWrote = 0;
 
 	AuthorizeClients();
 	CloseDeadClients();
@@ -1911,38 +2036,17 @@ int CEqbcs::CheckClients()
 			WriteLocalChar(listenBuf->readChar());
 		}
 	}
-	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next) {
-		while (cn->outBuf->hasWaiting() && cn->lastWriteError == 0) {
-			iRetCode = 1; // Any written to will be 1;
-			for (bufUsed=0; bufUsed<maxBuf && cn->outBuf->hasWaiting(); bufUsed++) {
-				writeBuf[bufUsed] = cn->outBuf->readChar();
-			}
-			if (bufUsed > 0) {
-				CSockio::iWriteSock(cn->iSocketHandle, writeBuf, bufUsed, &iBytesWrote);
-			}
-#ifdef UNIXWIN
-			if (iBytesWrote < 1 && WSAGetLastError()) {
-				cn->closeMe = 1;
-				cn->lastWriteError = WSAGetLastError();
-			}
-			WSASetLastError(0);
-#else
-			if (iBytesWrote < 1) {
-				cn->closeMe = 1;
-				cn->lastWriteError = iBytesWrote;
-			}
-#endif
-		}
-	}
+	WriteAllClients();
 	return iRetCode;
 }
 
 // ---------------------------------------------------------------------
-// Setup which sockets to listen on
+// Setup which sockets to listen on (and which have output waiting)
 // ---------------------------------------------------------------------
-void CEqbcs::SetupSelect(fd_set *fds)
+void CEqbcs::SetupSelect(fd_set *fds, fd_set *writeFds)
 {
 	FD_ZERO(fds);
+	FD_ZERO(writeFds);
 
 	// setup which sockets to listen on
 	FD_SET((unsigned)iServerHandle, fds);
@@ -1950,6 +2054,9 @@ void CEqbcs::SetupSelect(fd_set *fds)
 	for (CClientNode *cn=clientList; cn != NULL; cn = cn->next) {
 		if (cn->iSocketHandle != -1 && cn->closeMe != 1) {
 			FD_SET((unsigned)cn->iSocketHandle, fds);
+			if (!cn->pendingOut.empty()) {
+				FD_SET((unsigned)cn->iSocketHandle, writeFds);
+			}
 		}
 	}
 }
@@ -1977,20 +2084,19 @@ void CEqbcs::ProcessLoop(struct sockaddr_in *sockAddress)
 	// Extra handles for select (STDIN, OUT, ERR..)
 	// Not supposed to matter, but it has before
 	fd_set fds;
-	fd_set empty_fds1;
+	fd_set write_fds;
 	fd_set empty_fds2;
 	// Not worrying about FD_SETSIZE - if too small, then fix/recompile
 	struct timeval timeOut;
 	int selectMax;
 
-	FD_ZERO(&empty_fds1);
 	FD_ZERO(&empty_fds2);
 
 	PrintWelcome();
 
 	while (iExitNow == 0) {
 		CheckClients();
-		SetupSelect(&fds);
+		SetupSelect(&fds, &write_fds);
 
 #ifdef UNIXWIN
 		selectMax = getMaxFD();
@@ -2001,7 +2107,7 @@ void CEqbcs::ProcessLoop(struct sockaddr_in *sockAddress)
 		try {
 			timeOut.tv_sec = 5;
 			timeOut.tv_usec = 50;
-			iPending=select(selectMax, &fds, &empty_fds1, &empty_fds2, &timeOut);
+			iPending=select(selectMax, &fds, &write_fds, &empty_fds2, &timeOut);
 		}
 		catch(char * str) {
 			CTrace::dbg("Exception: %s", str);
@@ -2148,6 +2254,25 @@ int main(int argc, char* argv[])
 		if (!port.empty())
 		{
 			bcs.setPort(std::clamp(mq::GetIntFromString(port, EQBC_DEFAULT_PORT), 1, MAX_PORT_SIZE));
+		}
+	}
+
+	// The old 1.2.x server kept its password in MQ2EQBCS.ini; keep honouring it when EQBCS.ini sets none,
+	// so replacing that server doesn't lock out clients that send a password.
+	if (s_LoginString == LOGIN_START_TOKEN)
+	{
+		std::error_code ec;
+		const mINI::INIFile oldIniFile(absolute(std::filesystem::path(s_currentFile).parent_path() / "MQ2EQBCS.ini", ec).string());
+		mINI::INIStructure oldIni;
+		if (oldIniFile.read(oldIni))
+		{
+			const std::string& oldPassword = oldIni["Settings"]["Password"];
+			if (!oldPassword.empty())
+			{
+				s_LoginString = "LOGIN:";
+				s_LoginString.append(oldPassword);
+				s_LoginString.append("=");
+			}
 		}
 	}
 
