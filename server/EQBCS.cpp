@@ -155,7 +155,6 @@ class CClientNode
 public: // Constants
 	static const int MAX_CHARNAMELEN;
 	static const int CMD_BUFSIZE;
-	static const int PING_SECONDS;
 	static const int DEAD_SECONDS;
 	static const int LOGIN_SECONDS;
 	static const int MAX_LINELEN;
@@ -295,6 +294,11 @@ CEqbcs* runInstance = nullptr;
 const char* Title = PROG_TITLE;
 const char* Version = PROG_VERSION;
 
+// Seconds between PINGs to each client: [Settings] PingSeconds (or TimeOut) in EQBCS.ini, or -t. 30-180.
+constexpr int MIN_PING_SECONDS = 30;
+constexpr int MAX_PING_SECONDS = 180;
+int ping_seconds = MIN_PING_SECONDS;
+
 int    EQBCS_TraceSockets=0;
 int    EQBCS_iDebugMode = 1;
 
@@ -307,8 +311,8 @@ bool SOCKTRACE=false;
 const int CCharBufNode::CHUNKSIZE=      4000;
 
 const int CClientNode::MAX_CHARNAMELEN= 70;
-const int CClientNode::PING_SECONDS=    30;
 // Nothing heard (not even a PONG) for this long: the connection is dead.
+// Raised to 4 pings when PingSeconds is set above 30.
 const int CClientNode::DEAD_SECONDS=    120;
 // Connected but never logged in for this long: drop it.
 const int CClientNode::LOGIN_SECONDS=   60;
@@ -1649,7 +1653,7 @@ void CEqbcs::PingAllClients( time_t curTime )
 		}
 		// Clients answer every PING, so long silence means the connection is gone
 		// (crashed PC, pulled network) without the socket ever reporting an error.
-		if (cn->bAuthorized && curTime - cn->lastHeardSecs > CClientNode::DEAD_SECONDS)
+		if (cn->bAuthorized && curTime - cn->lastHeardSecs > std::max(CClientNode::DEAD_SECONDS, 4 * ping_seconds))
 		{
 			WriteLocalString("-- ");
 			WriteLocalString(cn->szCharName);
@@ -1657,7 +1661,7 @@ void CEqbcs::PingAllClients( time_t curTime )
 			cn->closeMe = 1;
 			continue;
 		}
-		if ( cn->lastPingSecs + cn->PING_SECONDS < curTime )
+		if ( cn->lastPingSecs + ping_seconds < curTime )
 		{
 			cn->outBuf->writesz( "\tPING\n" );
 			cn->lastPingSecs = curTime;
@@ -2071,7 +2075,20 @@ void CEqbcs::PrintWelcome()
 	WriteLocalString(Version);
 	WriteLocalString("\nWaiting for connections on port: ");
 	WriteLocalString(std::to_string(iPort).c_str());
-	WriteLocalString("...\n");
+	WriteLocalString(" interface: ");
+	if (iAddr == INADDR_ANY)
+	{
+		WriteLocalString("any");
+	}
+	else
+	{
+		char szAddr[INET_ADDRSTRLEN] = { 0 };
+		inet_ntop(AF_INET, &iAddr, szAddr, sizeof(szAddr));
+		WriteLocalString(szAddr);
+	}
+	WriteLocalString(" ping: ");
+	WriteLocalString(std::to_string(ping_seconds).c_str());
+	WriteLocalString("s...\n");
 }
 
 // ---------------------------------------------------------------------
@@ -2255,6 +2272,14 @@ int main(int argc, char* argv[])
 		{
 			bcs.setPort(std::clamp(mq::GetIntFromString(port, EQBC_DEFAULT_PORT), 1, MAX_PORT_SIZE));
 		}
+		// PingSeconds is the name the emu build wrote back to the ini; TimeOut is the name it read.
+		std::string pingsecs = ini["Settings"]["PingSeconds"];
+		if (pingsecs.empty())
+			pingsecs = ini["Settings"]["TimeOut"];
+		if (!pingsecs.empty())
+		{
+			ping_seconds = std::clamp(mq::GetIntFromString(pingsecs, MIN_PING_SECONDS), MIN_PING_SECONDS, MAX_PING_SECONDS);
+		}
 	}
 
 	// The old 1.2.x server kept its password in MQ2EQBCS.ini; keep honouring it when EQBCS.ini sets none,
@@ -2322,9 +2347,16 @@ int main(int argc, char* argv[])
 				i = argc + 1;
 			}
 		}
-		else if (_strnicmp("-t", argv[i],2)==0) {
-			i++;
+		else if (_strnicmp("-e", argv[i],2)==0) {
 			SOCKTRACE = true;
+		}
+		else if (_strnicmp("-t", argv[i],2)==0) {
+			if (i + 1 < argc && strchr("1234567890", *argv[++i]) != nullptr)
+				ping_seconds = std::clamp(mq::GetIntFromString(argv[i], MIN_PING_SECONDS), MIN_PING_SECONDS, MAX_PING_SECONDS);
+			else {
+				giveusage = 1;
+				i = argc + 1;
+			}
 		}
 #ifndef UNIXWIN
 		else if (_strnicmp("-u", argv[i],2)==0) {
@@ -2355,7 +2387,8 @@ int main(int argc, char* argv[])
 		fprintf(stderr, "  -r\t\tDisable process renaming (WIN only)\n");
 #endif
 		fprintf(stderr, "  -s <password>\tPassword to require for communication\n");
-		fprintf(stderr, "  -t\t\tEnable socket trace\n");
+		fprintf(stderr, "  -t <seconds>\tSeconds between pings to clients (30-180, default 30)\n");
+		fprintf(stderr, "  -e\t\tEnable socket trace\n");
 #ifndef UNIXWIN
 		fprintf(stderr, "  -u       \tSpecify user (UNIX only)\n");
 #endif
