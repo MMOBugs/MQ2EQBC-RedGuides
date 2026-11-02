@@ -2004,7 +2004,8 @@ public:
 		Names,
 		GotNames,
 		Packets,
-		HeartBeat
+		HeartBeat,
+		Count
 	};
 
 	EQBCType();
@@ -2026,6 +2027,7 @@ EQBCType::EQBCType() : MQ2Type("EQBC")
 	ScopedTypeMember(VarMembers, GotNames);
 	ScopedTypeMember(VarMembers, Packets);
 	ScopedTypeMember(VarMembers, HeartBeat);
+	ScopedTypeMember(VarMembers, Count);
 }
 
 bool EQBCType::OptStatus(char* Index)
@@ -2167,6 +2169,10 @@ bool EQBCType::GetMember(MQVarPtr VarPtr, const char* Member, char* Index, MQTyp
 	case VarMembers::HeartBeat:
 		Dest.Int64 = EQBC ? EQBC->LastTimeStamp : 0;
 		Dest.Type = mq::datatypes::pInt64Type;
+		return true;
+	case VarMembers::Count:
+		Dest.Int = static_cast<int>(connectedcharacters.size());
+		Dest.Type = mq::datatypes::pIntType;
 		return true;
 	}
 	return false;
