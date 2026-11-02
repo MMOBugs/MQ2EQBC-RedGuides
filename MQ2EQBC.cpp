@@ -26,7 +26,7 @@
 #pragma comment(lib,"wsock32.lib")
 
 PreSetup("MQ2EQBC");
-PLUGIN_VERSION(20.0);
+PLUGIN_VERSION(20.1);
 
 constexpr int WINSOCK_MAJOR = 2;
 constexpr int WINSOCK_MINOR = 2;
@@ -979,6 +979,41 @@ public:
 				if (start && ci_equals(Name, pLocalPlayer->Name))
 					continue;
 				if (GetSpawnByName(Name))
+				{
+					BCName(Name, szLine, silent);
+				}
+			}
+		}
+	}
+
+	static bool IsInRaid(const char* szName)
+	{
+		if (!pRaid || pRaid->RaidMemberCount < 1)
+			return false;
+
+		for (int i = 0; i < MAX_RAID_SIZE; ++i)
+		{
+			if (pRaid->locations[i] && ci_equals(pRaid->raidMembers[i].Name, szName))
+				return true;
+		}
+		return false;
+	}
+
+	// Connected characters that are in your raid, in zone or not
+	void BCR(const char* szLine, bool silent = false, int start = 1)
+	{
+		if (!ConnectReady() || !pLocalPC || !pRaid || pRaid->RaidMemberCount < 1)
+			return;
+
+		if (szLine && strlen(szLine))
+		{
+			for (auto itr = connectedcharacters.begin(); itr != connectedcharacters.end(); ++itr)
+			{
+				char Name[MAX_STRING] = { 0 };
+				strcpy_s(Name, itr->c_str());
+				if (start && ci_equals(Name, pLocalPlayer->Name))
+					continue;
+				if (IsInRaid(Name))
 				{
 					BCName(Name, szLine, silent);
 				}
@@ -2163,6 +2198,12 @@ void OutputHelp()
 	WriteOut("\ar#\ax \ay/bcg //command\ax (send Command to Group)");
 	WriteOut("\ar#\ax \ay/bcga your text\ax (send your text to Group including yourself)");
 	WriteOut("\ar#\ax \ay/bcga //command\ax (send Command to Group including yourself)");
+	WriteOut("\ar#\ax \ay/bcz //command\ax (send Command to connected names in your zone)");
+	WriteOut("\ar#\ax \ay/bcza //command\ax (send Command to connected names in your zone including yourself)");
+	WriteOut("\ar#\ax \ay/bcgz //command\ax (send Command to Group members in your zone)");
+	WriteOut("\ar#\ax \ay/bcgza //command\ax (send Command to Group members in your zone including yourself)");
+	WriteOut("\ar#\ax \ay/bcr //command\ax (send Command to connected names in your Raid)");
+	WriteOut("\ar#\ax \ay/bcra //command\ax (send Command to connected names in your Raid including yourself)");
 	WriteOut("\ar#\ax \ay/bct ToonName your text\ax (send your text to specific Toon)");
 	WriteOut("\ar#\ax \ay/bct ToonName //command\ax (send Command to ToonName)");
 	WriteOut("\ar#\ax \ay/bca //command\ax (send Command to all connected names EXCLUDING yourself)");
@@ -2415,6 +2456,18 @@ void BcgzaCmd(PSPAWNINFO pLPlayer, char* szLine)
 	EQBC->BCGZ(szLine, false, 0);
 }
 
+// bcr
+void BcrCmd(PSPAWNINFO pLPlayer, char* szLine)
+{
+	EQBC->BCR(szLine);
+}
+
+// bcra
+void BcraCmd(PSPAWNINFO pLPlayer, char* szLine)
+{
+	EQBC->BCR(szLine, false, 0);
+}
+
 // bcclear
 void ClearWndCmd(PSPAWNINFO pLPlayer, char* szLine)
 {
@@ -2641,6 +2694,8 @@ PLUGIN_API void InitializePlugin()
 	AddCommand("/bcza", BczaCmd);
 	AddCommand("/bcgz", BcgzCmd);
 	AddCommand("/bcgza", BcgzaCmd);
+	AddCommand("/bcr", BcrCmd);
+	AddCommand("/bcra", BcraCmd);
 	AddCommand("/bccmd", BccmdCmd);
 	AddCommand("/bcclear", ClearWndCmd);
 	AddCommand("/bcfont", WndFontCmd);
@@ -2681,6 +2736,8 @@ PLUGIN_API void ShutdownPlugin()
 	RemoveCommand("/bcza");
 	RemoveCommand("/bcgz");
 	RemoveCommand("/bcgza");
+	RemoveCommand("/bcr");
+	RemoveCommand("/bcra");
 	RemoveCommand("/bccmd");
 	RemoveCommand("/bcclear");
 	RemoveCommand("/bcfont");
