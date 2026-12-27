@@ -1767,7 +1767,7 @@ private:
 								pZoneInfo->ShortName, pSpawn->X, pSpawn->Y, pSpawn->Z,
 								pTarget ? pTarget->Name : "(null)", (pTarget) ? pTarget->Level : 0,
 								static_cast<int64_t>(pTarget ? pTarget->HPCurrent : 0), static_cast<int64_t>(pTarget ? pTarget->HPMax : 0),
-								pChar->pGroupInfo ? 1 : 0, pChar->pGroupInfo ? pChar->pGroupInfo->pLeader->Name.c_str() : "(null)"
+								pChar->pGroupInfo ? 1 : 0, pChar->pGroupInfo && pChar->pGroupInfo->pLeader ? pChar->pGroupInfo->pLeader->Name.c_str() : "(null)"
 							);
 							BciTransmit(szName, szBuff);
 						}
