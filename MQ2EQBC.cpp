@@ -2631,9 +2631,12 @@ PLUGIN_API unsigned long OnIncomingChat(char* szLine, unsigned long ulColor)
 	char          szTell[MAX_STRING]     = {0};
 	char          szOutgoing[MAX_STRING] = {0};
 	char*         pszText                = NULL;
-	unsigned long n                      = (unsigned long)(strchr(&szLine[2], '\x12') - &szLine[2]);
 
-	strncpy_s(szSender, &szLine[2], n);
+	if (!szLine[1]) return 0;
+	const char* pszEnd = strchr(&szLine[2], '\x12');
+	if (!pszEnd) return 0;
+
+	strncpy_s(szSender, &szLine[2], pszEnd - &szLine[2]);
 
 	if (SET->WatchRaid && ulColor == USERCOLOR_RAID)
 	{
